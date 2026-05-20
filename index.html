@@ -1,0 +1,337 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>전해질 농도 실시간 모니터링</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f4f7f6;
+            padding: 24px;
+        }
+        .dashboard-container {
+            width: 90%;
+            max-width: 900px;
+            margin: 0 auto;
+            background-color: white;
+            padding: 24px;
+            border-radius: 12px;
+            box-shadow: 0 8px 16px rgba(0,0,0,0.1);
+        }
+        h2 {
+            color: #333;
+            margin-bottom: 4px;
+            font-size: 20px;
+        }
+        .subtitle {
+            color: #666;
+            font-size: 14px;
+            margin-bottom: 20px;
+        }
+
+        /* 상단 지표 카드 */
+        .metric-row {
+            display: grid;
+            grid-template-columns: repeat(3, 1fr);
+            gap: 12px;
+            margin-bottom: 20px;
+        }
+        .metric {
+            background: #f8f9fa;
+            border-radius: 8px;
+            padding: 14px 16px;
+        }
+        .metric .label {
+            font-size: 12px;
+            color: #888;
+            margin-bottom: 4px;
+        }
+        .metric .value {
+            font-size: 22px;
+            font-weight: 600;
+            color: #333;
+        }
+        .metric .value.ok    { color: #1a8a5a; }
+        .metric .value.danger{ color: #c0392b; }
+
+        /* 컨트롤 영역 */
+        .controls {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 20px;
+            flex-wrap: wrap;
+        }
+        button {
+            padding: 8px 16px;
+            border-radius: 8px;
+            border: 1px solid #ccc;
+            background: white;
+            cursor: pointer;
+            font-size: 14px;
+            transition: background 0.15s;
+        }
+        button:hover { background: #f0f0f0; }
+        #btn-disconnect { display: none; }
+
+        .status-badge {
+            font-size: 12px;
+            padding: 4px 12px;
+            border-radius: 8px;
+            border: 1px solid #ddd;
+            color: #888;
+            background: #f8f9fa;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .status-badge.connected {
+            background: #e6f4ee;
+            color: #1a8a5a;
+            border-color: #a3d9be;
+        }
+        .dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 50%;
+            background: currentColor;
+            flex-shrink: 0;
+        }
+
+        /* 차트 영역 */
+        .chart-card {
+            border: 1px solid #e8e8e8;
+            border-radius: 10px;
+            padding: 16px;
+        }
+        .calib-info {
+            margin-top: 12px;
+            background: #f8f9fa;
+            border-radius: 8px;
+            padding: 10px 14px;
+            font-size: 12px;
+            color: #888;
+            display: flex;
+            gap: 20px;
+            flex-wrap: wrap;
+        }
+        .calib-info span strong {
+            color: #444;
+            font-weight: 600;
+        }
+    </style>
+</head>
+<body>
+<div class="dashboard-container">
+    <h2>⚡ 전해질 농도 실시간 모니터링</h2>
+    <p class="subtitle">Web Serial API — 아두이노 Raw 데이터(0~1023) → 농도(%) 변환 파이프라인</p>
+
+    <!-- 상단 지표 -->
+    <div class="metric-row">
+        <div class="metric">
+            <div class="label">현재 농도</div>
+            <div class="value" id="cur-conc">—</div>
+        </div>
+        <div class="metric">
+            <div class="label">Raw 센서값</div>
+            <div class="value" id="cur-raw">—</div>
+        </div>
+        <div class="metric">
+            <div class="label">수신 횟수</div>
+            <div class="value" id="cur-count">0</div>
+        </div>
+    </div>
+
+    <!-- 연결 컨트롤 -->
+    <div class="controls">
+        <button id="btn-connect" onclick="connectSerial()">🔌 아두이노 연결</button>
+        <button id="btn-disconnect" onclick="disconnectSerial()">❌ 연결 해제</button>
+        <div class="status-badge" id="status-badge">
+            <span class="dot"></span> 연결 대기 중
+        </div>
+    </div>
+
+    <!-- 차트 -->
+    <div class="chart-card">
+        <canvas id="concentrationChart"></canvas>
+        <div class="calib-info">
+            <span>💧 맹물 기준: Raw <strong id="c-raw-low"></strong> → <strong>0%</strong></span>
+            <span>🧪 전해질 기준: Raw <strong id="c-raw-high"></strong> → <strong>30%</strong></span>
+            <span>⚙️ 보정값은 코드 상단 상수 4개로 수정</span>
+        </div>
+    </div>
+</div>
+
+<script>
+    // =========================================================
+    // [보정 상수] — 이 4개 숫자만 바꾸면 캘리브레이션 완료
+    // =========================================================
+    const RAW_MIN  = 100;   // 맹물일 때 센서 Raw값
+    const CONC_MIN = 0;     // 맹물 농도 (%)
+    const RAW_MAX  = 700;   // 기준 전해질 용액일 때 센서 Raw값
+    const CONC_MAX = 30;    // 기준 전해질 농도 (%)
+    // =========================================================
+
+    // 캘리브레이션 정보를 화면에 반영
+    document.getElementById('c-raw-low').textContent  = RAW_MIN;
+    document.getElementById('c-raw-high').textContent = RAW_MAX;
+
+    // ---------------------------------------------------------
+    // 변환 함수: Raw(0~1023) → 농도(%)
+    //   비례식: conc = (raw - RAW_MIN) / (RAW_MAX - RAW_MIN)
+    //                × (CONC_MAX - CONC_MIN) + CONC_MIN
+    //   범위 밖 값은 클램핑하여 안전하게 처리
+    // ---------------------------------------------------------
+    function mapRawToConc(raw) {
+        const clamped = Math.max(RAW_MIN, Math.min(RAW_MAX, raw));
+        return ((clamped - RAW_MIN) / (RAW_MAX - RAW_MIN))
+               * (CONC_MAX - CONC_MIN) + CONC_MIN;
+    }
+
+    // ---------------------------------------------------------
+    // Chart.js 초기화
+    // ---------------------------------------------------------
+    const ctx = document.getElementById('concentrationChart').getContext('2d');
+    const concentrationChart = new Chart(ctx, {
+        type: 'line',
+        data: {
+            labels: [],
+            datasets: [{
+                label: '전해질 농도 (%)',
+                data: [],
+                borderColor: 'rgba(54, 162, 235, 1)',
+                backgroundColor: 'rgba(54, 162, 235, 0.15)',
+                borderWidth: 2,
+                pointRadius: 2,
+                tension: 0.3
+            }]
+        },
+        options: {
+            responsive: true,
+            animation: false,
+            scales: {
+                x: {
+                    title: { display: true, text: '시간 (수신 횟수)' },
+                    ticks: { maxTicksLimit: 10 }
+                },
+                y: {
+                    title: { display: true, text: '농도 (%)' },
+                    min: 0,
+                    max: 50
+                }
+            }
+        }
+    });
+
+    // ---------------------------------------------------------
+    // Web Serial API 연동
+    // ---------------------------------------------------------
+    let port          = null;
+    let reader        = null;
+    let readLoopActive = false;
+    let buffer        = '';    // 줄바꿈 기준 파싱용 버퍼
+    let timeCounter   = 0;
+
+    // 연결 상태 UI 업데이트
+    function setStatus(connected) {
+        const badge    = document.getElementById('status-badge');
+        const btnConn  = document.getElementById('btn-connect');
+        const btnDisc  = document.getElementById('btn-disconnect');
+        if (connected) {
+            badge.className = 'status-badge connected';
+            badge.innerHTML = '<span class="dot"></span> 연결됨';
+            btnConn.style.display  = 'none';
+            btnDisc.style.display  = '';
+        } else {
+            badge.className = 'status-badge';
+            badge.innerHTML = '<span class="dot"></span> 연결 대기 중';
+            btnConn.style.display  = '';
+            btnDisc.style.display  = 'none';
+        }
+    }
+
+    // 연결 버튼 클릭
+    async function connectSerial() {
+        if (!('serial' in navigator)) {
+            alert('Web Serial API를 지원하지 않는 브라우저입니다.\nChrome 또는 Edge 89 이상을 사용해 주세요.');
+            return;
+        }
+        try {
+            port = await navigator.serial.requestPort();   // 포트 선택 팝업
+            await port.open({ baudRate: 9600 });           // 아두이노와 동일한 baud rate
+            setStatus(true);
+            readLoopActive = true;
+            readLoop();
+        } catch (err) {
+            console.error('Serial 연결 오류:', err);
+            alert('연결 실패: ' + err.message);
+        }
+    }
+
+    // 연결 해제 버튼 클릭
+    async function disconnectSerial() {
+        readLoopActive = false;
+        try {
+            if (reader) { await reader.cancel(); reader = null; }
+            if (port)   { await port.close();   port   = null; }
+        } catch(e) { console.warn(e); }
+        setStatus(false);
+    }
+
+    // 시리얼 수신 루프 — TextDecoderStream으로 바이트 → 문자열 변환
+    async function readLoop() {
+        const decoder   = new TextDecoderStream();
+        const inputDone = port.readable.pipeTo(decoder.writable);
+        reader          = decoder.readable.getReader();
+        try {
+            while (readLoopActive) {
+                const { value, done } = await reader.read();
+                if (done) break;
+
+                buffer += value;
+                // 줄바꿈(\n) 기준으로 완성된 라인만 처리
+                const lines = buffer.split('\n');
+                buffer = lines.pop();   // 마지막 미완성 조각은 버퍼에 유지
+
+                for (const line of lines) {
+                    const trimmed = line.trim();
+                    if (trimmed === '') continue;
+                    const raw = parseInt(trimmed, 10);
+                    if (isNaN(raw)) continue;   // 숫자가 아닌 라인 무시
+                    processRaw(raw);
+                }
+            }
+        } catch (e) {
+            if (readLoopActive) console.error('읽기 오류:', e);
+        } finally {
+            reader = null;
+        }
+    }
+
+    // Raw값 수신 → 변환 → 차트·지표 업데이트
+    function processRaw(raw) {
+        const conc = mapRawToConc(raw);
+        timeCounter++;
+
+        // 지표 카드 업데이트
+        document.getElementById('cur-raw').textContent   = raw;
+        document.getElementById('cur-count').textContent = timeCounter;
+        const concEl = document.getElementById('cur-conc');
+        concEl.textContent  = conc.toFixed(1) + '%';
+        concEl.className    = 'value ' + (conc > 25 ? 'danger' : conc > 5 ? 'ok' : '');
+
+        // 차트에 데이터 추가 (최대 50개 슬라이딩 윈도우)
+        concentrationChart.data.labels.push(timeCounter);
+        concentrationChart.data.datasets[0].data.push(parseFloat(conc.toFixed(2)));
+        if (concentrationChart.data.labels.length > 50) {
+            concentrationChart.data.labels.shift();
+            concentrationChart.data.datasets[0].data.shift();
+        }
+        concentrationChart.update();
+    }
+</script>
+</body>
+</html>
